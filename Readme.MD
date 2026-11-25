@@ -132,6 +132,13 @@ first) and which one is live. `GET /api/search?q=...&collection=cuspera_pages_bu
 searches that build instead of the live one (e.g. to compare with the previous build; 404 if it does
 not exist). Optional `semantic=0|1` overrides semantic use-case search for one request.
 
+`GET /api/search?q=...&context_pid=589` searches from a product page (here 6sense). The product's
+own results come first and the global ones stay below: on a bare intent (`news`, `alternatives`,
+`compare`, ...) its own pages lead; when another product is shown, `<product> vs <other>` comparisons
+lead (and `vs demandbase` / `compare demandbase` means `6sense vs Demandbase`); its own use cases
+matching the query lead. An empty query returns the product's panels (as on hover). An unknown
+pid is ignored. The demo page has a product ID box for this (or open it with `?context=589`).
+
 ## Catalog source file (JSON Lines)
 
 The whole catalog can live in one JSON Lines file: one JSON object per line, each a

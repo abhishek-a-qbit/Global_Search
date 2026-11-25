@@ -45,14 +45,17 @@ def api_product(pid: int):
 
 
 @app.get("/api/more")
-def api_more(kind: Literal["use_case", "compare"],
+def api_more(kind: Literal["use_case", "compare", "page"],
              q: str = Query("", max_length=200, description="use_case: the query"),
-             page: int = Query(2, ge=2, le=1000, description="use_case: the page"),
+             page: int = Query(2, ge=2, le=1000, description="use_case / page: the page"),
              pids: str = Query("", max_length=1000, pattern=r"^(\d+(,\d+){0,49})?$",
-                               description="compare: the products (comma-separated, in list order)")):
-    """The next page of an ambiguous search's use cases or comparisons (the board loads it on scroll)."""
+                               description="compare: the products (comma-separated, in list order)"),
+             type: str = Query("", description="page: the section type (news, customer_story, "
+                                               "alternatives, use_cases, compare, category, industry)")):
+    """The next page of an ambiguous search's use cases or comparisons, or of a bare
+    intent's section (the board loads it on scroll)."""
     try:
-        return search.more(kind, q, page, [int(x) for x in pids.split(",") if x])
+        return search.more(kind, q, page, [int(x) for x in pids.split(",") if x], ptype=type)
     except (TypesenseClientError, RuntimeError, httpx.HTTPError) as e:
         raise HTTPException(503, f"Typesense error: {e}")
 
@@ -77,10 +80,13 @@ def api_search(q: str = Query("", max_length=200),
                                               "for this request (0/1); default: the server's setting"),
                collection: str | None = Query(None, pattern=rf"^{ALIAS}_build_\d+$",
                                               description="Search this build instead of the live one "
-                                                          "(see /api/collections)")):
+                                                          "(see /api/collections)"),
+               context_pid: int | None = Query(None, ge=0, description="The product whose page the search "
+                                               "is made from: its results first, and an empty query shows "
+                                               "its panels (unknown products are ignored)")):
     t0 = time.perf_counter()
     try:
-        result = search.run(q, semantic, collection)
+        result = search.run(q, semantic, collection, context_pid)
     except (TypesenseClientError, RuntimeError, httpx.HTTPError) as e:   # httpx: timeouts, connection errors
         if collection and collection not in {c["name"] for c in api_collections()["collections"]}:
             raise HTTPException(404, f"Collection not found: {collection}")

@@ -17,6 +17,8 @@
   input { width:100%; padding:14px 16px; font-size:17px; border:1px solid var(--line);
           border-radius:12px; background:var(--card); color:var(--text); outline:none; }
   input:focus { border-color:var(--accent); box-shadow:0 0 0 3px color-mix(in srgb, var(--accent) 25%, transparent); }
+  .ctxbar { display:flex; align-items:center; gap:8px; margin-top:8px; font-size:13px; color:var(--muted); }
+  .ctxbar input { width:180px; padding:6px 10px; font-size:14px; border-radius:8px; }
   .chips { margin:10px 0 4px; display:flex; flex-wrap:wrap; gap:6px; }
   .chip { border:1px solid var(--line); background:var(--card); color:var(--muted); border-radius:999px;
           padding:3px 10px; font-size:13px; cursor:pointer; }
@@ -47,6 +49,10 @@
 <main>
   <h1>Cuspera global search <span style="color:var(--muted);font-weight:400">(demo)</span></h1>
   <input id="q" type="search" placeholder="Try: 6sense, algolia news, canva vs fi, crm" autofocus autocomplete="off">
+  <label class="ctxbar">On product page (product ID):
+    <input id="ctx" type="text" inputmode="numeric" placeholder="e.g. 589 (6sense)" autocomplete="off">
+    <span id="ctxname"></span>
+  </label>
   <div class="chips" id="chips">
   </div>
   <div class="meta" id="meta"></div>
@@ -62,6 +68,10 @@ const EXAMPLES = ["6s", "6sense", "6sense news", "news 6sense", "algoli", "algol
 const $q = document.getElementById("q");
 const $meta = document.getElementById("meta");
 const $board = document.getElementById("board");
+const $ctx = document.getElementById("ctx");        // the product page the search is made from (product ID)
+const $ctxname = document.getElementById("ctxname");
+$ctx.value = new URLSearchParams(location.search).get("context") || "";
+const contextPid = () => /^\d+$/.test($ctx.value.trim()) ? $ctx.value.trim() : "";
 
 // columns: products | use cases | pages (news, stories, alternatives, categories, industries) | comparisons
 const GROUPS = [
@@ -91,13 +101,22 @@ $q.addEventListener("input", () => {
   clearTimeout(timer);
   timer = setTimeout(() => search($q.value), 150);          // debounce
 });
+$ctx.addEventListener("input", () => {                       // new context: search again (empty query: its panels)
+  clearTimeout(timer);
+  timer = setTimeout(() => search($q.value), 250);
+});
+$q.addEventListener("focus", () => { if (!$q.value.trim() && contextPid()) search(""); });
+if (contextPid()) search("");
 
 async function search(q) {
   if (controller) controller.abort();                        // cancel stale request
-  if (q.trim().length < 2) { $meta.textContent = ""; $board.replaceChildren(); lastSearch = null; return; }
+  const ctx = contextPid();
+  if (!ctx) $ctxname.textContent = "";
+  if (q.trim().length < 2 && !ctx) { $meta.textContent = ""; $board.replaceChildren(); lastSearch = null; return; }
   controller = new AbortController();
   try {
-    const res = await fetch(API_BASE + "/api/search?q=" + encodeURIComponent(q), { signal: controller.signal });
+    const url = "/api/search?q=" + encodeURIComponent(q) + (ctx ? "&context_pid=" + ctx : "");
+    const res = await fetch(API_BASE + url, { signal: controller.signal });
     if (res.status === 503) timer = setTimeout(() => search($q.value), 5000);   // cold start: retry while loading
     if (!res.ok) throw new Error(await res.json().then(b => b.detail, () => null) || `${res.status} ${res.statusText}`);
     lastSearch = await res.json();
@@ -174,6 +193,9 @@ async function loadMore(key) {
     if (n.kind === "use_case") {
       const r = await getJSON(`/api/more?kind=use_case&q=${encodeURIComponent(n.q)}&page=${n.page}`);
       items = r.items; next = r.next;
+    } else if (n.kind === "page") {                 // bare intent ('news'): the next page of the section
+      const r = await getJSON(`/api/more?kind=page&type=${n.type}&page=${n.page}` + (n.q ? `&q=${encodeURIComponent(n.q)}` : ""));
+      items = r.items; next = r.next;
     } else {                                      // comparisons: of the next few products, in list order
       const pids = sectionItems(data.sections, "products").map(it => it.pid).filter(Boolean);
       let offset = n.offset;
@@ -213,6 +235,8 @@ $board.addEventListener("scroll", e => {         // scroll does not bubble: list
 
 function renderMeta(data) {
   const parts = [];
+  if (contextPid()) $ctxname.innerHTML = data.context ? `on <b>${esc(data.context.name)}</b>` : "unknown product (ignored)";
+  if (data.context) parts.push(`context: <b>${esc(data.context.name)}</b>`);
   parts.push(data.anchor ? `anchor: <b>${esc(data.anchor)}</b> (${data.rule})` : `no confident product (${data.rule})`);
   if (data.anchor2) parts.push(`vs <b>${esc(data.anchor2)}</b>`);
   if (data.intent) parts.push(`intent: <b>${data.intent}</b>`);
@@ -228,7 +252,8 @@ function renderBoard() {
   $board.querySelectorAll(".box").forEach(b => scrolls[b.dataset.col] = b.querySelector(".items").scrollTop);
   const products = sectionItems(lastSearch.sections, "products");   // kept while hovering
   const cols = columnsFor(detail ? detail.sections : lastSearch.sections)
-    .map((c, i) => i === 0 ? { ...c, items: products, total: products.length, paged: null } : c)
+    .map((c, i) => i === 0 ? { ...c, items: products, total: c.total || products.length,
+                              paged: detail ? null : c.paged } : c)
     .filter(c => c.items.length);                                   // no empty boxes
   if (!cols.length) {
     $board.replaceChildren(el("div", "empty", "No results"));
