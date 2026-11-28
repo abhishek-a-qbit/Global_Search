@@ -81,12 +81,16 @@ def api_search(q: str = Query("", max_length=200),
                collection: str | None = Query(None, pattern=rf"^{ALIAS}_build_\d+$",
                                               description="Search this build instead of the live one "
                                                           "(see /api/collections)"),
-               context_pid: int | None = Query(None, ge=0, description="The product whose page the search "
-                                               "is made from: its results first, and an empty query shows "
-                                               "its panels (unknown products are ignored)")):
+               context_url: str | None = Query(None, max_length=1000, description="The page the search is "
+                                               "made from: a product page (or its news / customer-story / "
+                                               "alternatives page), a compare page or a category page. Its "
+                                               "results come first, and an empty query shows its panels "
+                                               "(other or unknown pages are ignored)"),
+               context_pid: int | None = Query(None, ge=0, description="Shortcut for a product page, by "
+                                               "product id (context_url wins if both are given)")):
     t0 = time.perf_counter()
     try:
-        result = search.run(q, semantic, collection, context_pid)
+        result = search.run(q, semantic, collection, context_url, context_pid)
     except (TypesenseClientError, RuntimeError, httpx.HTTPError) as e:   # httpx: timeouts, connection errors
         if collection and collection not in {c["name"] for c in api_collections()["collections"]}:
             raise HTTPException(404, f"Collection not found: {collection}")

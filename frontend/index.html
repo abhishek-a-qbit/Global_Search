@@ -18,7 +18,7 @@
           border-radius:12px; background:var(--card); color:var(--text); outline:none; }
   input:focus { border-color:var(--accent); box-shadow:0 0 0 3px color-mix(in srgb, var(--accent) 25%, transparent); }
   .ctxbar { display:flex; align-items:center; gap:8px; margin-top:8px; font-size:13px; color:var(--muted); }
-  .ctxbar input { width:180px; padding:6px 10px; font-size:14px; border-radius:8px; }
+  .ctxbar input { flex:1; max-width:560px; padding:6px 10px; font-size:14px; border-radius:8px; }
   .chips { margin:10px 0 4px; display:flex; flex-wrap:wrap; gap:6px; }
   .chip { border:1px solid var(--line); background:var(--card); color:var(--muted); border-radius:999px;
           padding:3px 10px; font-size:13px; cursor:pointer; }
@@ -49,8 +49,9 @@
 <main>
   <h1>Cuspera global search <span style="color:var(--muted);font-weight:400">(demo)</span></h1>
   <input id="q" type="search" placeholder="Try: 6sense, algolia news, canva vs fi, crm" autofocus autocomplete="off">
-  <label class="ctxbar">On product page (product ID):
-    <input id="ctx" type="text" inputmode="numeric" placeholder="e.g. 589 (6sense)" autocomplete="off">
+  <label class="ctxbar">Searching from page:
+    <input id="ctx" type="text" autocomplete="off"
+           placeholder="product / compare / category page URL, e.g. https://www.cuspera.com/compare/6sense-vs-demandbase-one/589/826">
     <span id="ctxname"></span>
   </label>
   <div class="chips" id="chips">
@@ -68,10 +69,14 @@ const EXAMPLES = ["6s", "6sense", "6sense news", "news 6sense", "algoli", "algol
 const $q = document.getElementById("q");
 const $meta = document.getElementById("meta");
 const $board = document.getElementById("board");
-const $ctx = document.getElementById("ctx");        // the product page the search is made from (product ID)
+const $ctx = document.getElementById("ctx");        // the page the search is made from: its URL (or a product id)
 const $ctxname = document.getElementById("ctxname");
 $ctx.value = new URLSearchParams(location.search).get("context") || "";
-const contextPid = () => /^\d+$/.test($ctx.value.trim()) ? $ctx.value.trim() : "";
+function contextParam() {
+  const v = $ctx.value.trim();
+  if (!v) return "";
+  return /^\d+$/.test(v) ? "&context_pid=" + v : "&context_url=" + encodeURIComponent(v);
+}
 
 // columns: products | use cases | pages (news, stories, alternatives, categories, industries) | comparisons
 const GROUPS = [
@@ -105,17 +110,17 @@ $ctx.addEventListener("input", () => {                       // new context: sea
   clearTimeout(timer);
   timer = setTimeout(() => search($q.value), 250);
 });
-$q.addEventListener("focus", () => { if (!$q.value.trim() && contextPid()) search(""); });
-if (contextPid()) search("");
+$q.addEventListener("focus", () => { if (!$q.value.trim() && contextParam()) search(""); });
+if (contextParam()) search("");
 
 async function search(q) {
   if (controller) controller.abort();                        // cancel stale request
-  const ctx = contextPid();
+  const ctx = contextParam();
   if (!ctx) $ctxname.textContent = "";
   if (q.trim().length < 2 && !ctx) { $meta.textContent = ""; $board.replaceChildren(); lastSearch = null; return; }
   controller = new AbortController();
   try {
-    const url = "/api/search?q=" + encodeURIComponent(q) + (ctx ? "&context_pid=" + ctx : "");
+    const url = "/api/search?q=" + encodeURIComponent(q) + ctx;
     const res = await fetch(API_BASE + url, { signal: controller.signal });
     if (res.status === 503) timer = setTimeout(() => search($q.value), 5000);   // cold start: retry while loading
     if (!res.ok) throw new Error(await res.json().then(b => b.detail, () => null) || `${res.status} ${res.statusText}`);
@@ -235,7 +240,8 @@ $board.addEventListener("scroll", e => {         // scroll does not bubble: list
 
 function renderMeta(data) {
   const parts = [];
-  if (contextPid()) $ctxname.innerHTML = data.context ? `on <b>${esc(data.context.name)}</b>` : "unknown product (ignored)";
+  if (contextParam()) $ctxname.innerHTML = data.context
+    ? `${data.context.kind}: <b>${esc(data.context.name)}</b>` : "not a product / compare / category page (ignored)";
   if (data.context) parts.push(`context: <b>${esc(data.context.name)}</b>`);
   parts.push(data.anchor ? `anchor: <b>${esc(data.anchor)}</b> (${data.rule})` : `no confident product (${data.rule})`);
   if (data.anchor2) parts.push(`vs <b>${esc(data.anchor2)}</b>`);

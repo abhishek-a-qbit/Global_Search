@@ -132,12 +132,18 @@ first) and which one is live. `GET /api/search?q=...&collection=cuspera_pages_bu
 searches that build instead of the live one (e.g. to compare with the previous build; 404 if it does
 not exist). Optional `semantic=0|1` overrides semantic use-case search for one request.
 
-`GET /api/search?q=...&context_pid=589` searches from a product page (here 6sense). The product's
-own results come first and the global ones stay below: on a bare intent (`news`, `alternatives`,
-`compare`, ...) its own pages lead; when another product is shown, `<product> vs <other>` comparisons
-lead (and `vs demandbase` / `compare demandbase` means `6sense vs Demandbase`); its own use cases
-matching the query lead. An empty query returns the product's panels (as on hover). An unknown
-pid is ignored. The demo page has a product ID box for this (or open it with `?context=589`).
+`GET /api/search?q=...&context_url=<page url>` searches from a page of the site. The page's own
+results come first and the global ones stay below; an empty query returns the page's panels.
+
+| Page (`context_url`) | Boosted |
+|---|---|
+| Product page, or its `/news`, `/customer-story`, `/alternatives` | Bare intent (`news`, `compare`, ...): its own pages first. Another product shown: `<product> vs <other>` first (`vs demandbase` / `compare demandbase` means `6sense vs Demandbase`). Its use cases matching the query first. Empty query: its panels, as on hover |
+| Compare page (`/compare/a-vs-b/<id>/<id>`) | The same for **both** products: both products' pages, `A vs X` / `B vs X` for a third product X, both products' use cases (each linked to its owner). Empty query: both panels, the page's own pair first |
+| Category page (`/categories/<slug>`) | Through its most popular products (up to 250): their pages on a bare intent, comparisons *inside* the category for `compare`, its products first among matching products, their use cases first. Empty query: top products, their pages and in-category comparisons |
+
+Other pages (vendors, industries) and unknown products / categories are ignored. `context_pid=589`
+is a shortcut for a product page. The demo page has a "Searching from page" box (a URL, or a
+product id), also filled from `?context=<url or id>`.
 
 ## Catalog source file (JSON Lines)
 

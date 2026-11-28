@@ -3,10 +3,11 @@ import contextvars
 import functools
 import itertools
 import re
+from urllib.parse import urlsplit
 
 from config import ALIAS, BASE, SEMANTIC_MAX_DISTANCE, SEMANTIC_USE_CASES, make_client
 from scripts.Textutil import norm
-from scripts.documents import category_slug_candidates
+from scripts.documents import category_slug_candidates, path_id
 
 MIN_CHARS = 2
 MAX_SPLIT_TOKENS = 6
@@ -58,6 +59,8 @@ TOPIC_ALIASES = {        # extra names for categories / industries, keyed by nor
     "e commerce platform": ["ecommerce"],
     "e commerce software": ["ecommerce"],
 }
+GENERIC_WORDS = {"software", "softwares", "tool", "tools", "platform", "platforms", "solution", "solutions",
+                 "app", "apps", "system", "systems", "vendor", "vendors", "provider", "providers", "best", "top"}
 INITIALS_SKIP = {"and", "or", "of"}
 INITIALS_BLOCKLIST = {"its"}                     # real words: would hijack plain queries
 HEAVY_FIELDS = "use_case_names,use_case_text,embedding,use_case_ids"
@@ -81,15 +84,19 @@ def is_use_case_name(nq: str) -> bool:
     return any(norm(d["title"]) == nq for d in hits)
 
 
+MAX_MULTI_SEARCH = 50                               # Typesense's limit_multi_searches default
+
+
 def _perform(searches: list[dict], cl=client) -> list[dict]:
-    if not searches:
-        return []
-    response = cl.multi_search.perform({"searches": [{"collection": COLLECTION.get(), "exclude_fields": HEAVY_FIELDS, **s}
-                                                         for s in searches]})   # long lists: fetched only when shown
-    for res in response["results"]:
-        if "error" in res:
-            raise RuntimeError(res["error"])
-    return response["results"]
+    results = []
+    for i in range(0, len(searches), MAX_MULTI_SEARCH):   # long queries ('https://...') make more than 50
+        response = cl.multi_search.perform({"searches": [{"collection": COLLECTION.get(), "exclude_fields": HEAVY_FIELDS, **s}
+                                                             for s in searches[i:i + MAX_MULTI_SEARCH]]})   # long lists: fetched only when shown
+        for res in response["results"]:
+            if "error" in res:
+                raise RuntimeError(res["error"])
+        results += response["results"]
+    return results
 
 
 def msearch(searches: list[dict], cl=client) -> list[list[dict]]:
@@ -523,39 +530,138 @@ def topic_alias_hits(nq: str):
 
 
 def run(q: str, semantic: bool | None = None, collection: str | None = None,
-        context_pid: int | None = None) -> dict:
+        context_url: str | None = None, context_pid: int | None = None) -> dict:
     """collection: search this collection instead of the alias (side-by-side comparison of builds).
-    context_pid: the product whose page the search is made from; its results are boosted (never filtered)."""
+    context_url: the page the search is made from (see resolve_context); its results are boosted,
+    never filtered. context_pid: a product page, by product id."""
     token = COLLECTION.set(collection or ALIAS)
     try:
-        return _run(q, semantic, _context(context_pid) if context_pid is not None else None)
+        return _run(q, semantic, resolve_context(context_url, context_pid))
     finally:
         COLLECTION.reset(token)
 
 
+# ---- page context: searching from a product, compare or category page -------------------
 CONTEXT_COMPARE_LEADS = HARD_SEPS | {"compare", "comparing", "compared", "against", "with"}
+CATEGORY_MEMBERS = 250                          # a category's most popular products: its context
+PANEL_ORDER = ["category", "use_cases", "news", "customer_story", "alternatives", "compare"]
+NO_HEAVY = {"exclude_fields": "use_case_text,embedding,use_case_ids"}
 
 
-def _context(pid: int):
-    """(product doc, its use-case ids) of the context product; None if it has no page."""
-    prod, ucs = msearch([dict(q="*", filter_by=f"type:=product && product_ids:={pid}", per_page=1),
-                         dict(q="*", filter_by=f"type:=use_cases && product_ids:={pid}", per_page=1,
-                              include_fields="use_case_ids", exclude_fields="embedding,use_case_text")])
-    return (prod[0], ucs[0].get("use_case_ids", []) if ucs else []) if prod else None
+def resolve_context(url: str | None = None, pid: int | None = None) -> dict | None:
+    """The page a search is made from, by its URL (or a product id):
+      /products/<slug>-x-<id>[/news|/customer-story|/alternatives]   product
+      /compare/<a>-vs-<b>/<id>/<id>                                    compare (both products)
+      /categories/<slug>                                               category (its most popular products)
+    -> {"kind", "path", "name", "products": [(product doc, its use-case ids)], "category", "members"};
+    None for other pages and unknown products / categories."""
+    if url:
+        path = urlsplit(url.strip()).path.rstrip("/")
+        parts = path.strip("/").split("/")
+        if parts[0] == "categories" and len(parts) == 2:
+            return _category_context(path)
+        if parts[0] == "products" and len(parts) >= 2 and (m := re.search(r"-x-(\d+)$", parts[1])):
+            pids = [int(m.group(1))]
+        elif parts[0] == "compare" and len(parts) >= 3 and parts[-1].isdigit() and parts[-2].isdigit():
+            pids = list(dict.fromkeys([int(parts[-2]), int(parts[-1])]))
+        else:
+            return None
+    elif pid is not None:
+        path, pids = None, [pid]
+    else:
+        return None
+    res = msearch([s for i in pids for s in (
+        dict(q="*", filter_by=f"type:=product && product_ids:={i}", per_page=1),
+        dict(q="*", filter_by=f"type:=use_cases && product_ids:={i}", per_page=1,
+             include_fields="use_case_ids", exclude_fields="embedding,use_case_text"))])
+    products = [(res[2 * k][0], res[2 * k + 1][0].get("use_case_ids", []) if res[2 * k + 1] else [])
+                for k in range(len(pids)) if res[2 * k]]
+    if not products:
+        return None
+    return {"kind": "compare" if len(products) == 2 else "product", "path": path or products[0][0]["path"],
+            "name": " vs ".join(d["title"] for d, _ in products), "products": products,
+            "category": None, "members": []}
+
+
+def _category_context(path: str) -> dict | None:
+    cat = msearch([dict(q="*", filter_by=f"id:=`{path_id('category', path)}`", per_page=1)])[0]
+    if not cat:
+        return None
+    members = msearch([dict(q="*", filter_by=f"type:=product && category_id:=`{cat[0]['id']}`",
+                            sort_by="popularity:desc", per_page=CATEGORY_MEMBERS)])[0]
+    return {"kind": "category", "path": path, "name": cat[0]["title"], "products": [],
+            "category": cat[0], "members": members}
 
 
 def _context_info(ctx) -> dict | None:
-    return {"pid": ctx[0]["product_ids"][0], "name": ctx[0]["title"]} if ctx else None
+    if not ctx:
+        return None
+    return {"kind": ctx["kind"], "url": BASE + ctx["path"], "name": ctx["name"],
+            "pids": [d["product_ids"][0] for d, _ in ctx["products"]]}
+
+
+def _member_ids(ctx) -> list[int]:
+    return [d["product_ids"][0] for d in ctx["members"]]
+
+
+def _members_search(kind: str, ids: list[int]) -> dict:
+    """A category's products' pages of one type, most popular first."""
+    return dict(q="*", filter_by=f"type:={kind} && product_ids:[{','.join(map(str, ids))}]",
+                sort_by="popularity:desc", per_page=PAGE_SIZE, **(NO_HEAVY if kind == "use_cases" else {}))
+
+
+COMPARE_MEMBERS = 40     # members whose in-category comparisons are fetched: one search each (<= 50 per request)
+
+
+def _within_searches(ids: list[int]) -> list[dict]:
+    """Comparisons inside a category: for each top member, its comparisons with another member
+    (Typesense cannot filter 'both products in a set' in one search)."""
+    return [dict(q="*", filter_by=f"type:=compare && product_ids:={pid} && "
+                                  f"product_ids:[{','.join(str(i) for i in ids if i != pid)}]",
+                 sort_by="popularity:desc", per_page=10) for pid in ids[:COMPARE_MEMBERS] if len(ids) > 1]
+
+
+def _merge_within(results: list[list[dict]]) -> list[dict]:
+    return sorted(_dedupe(d for r in results for d in r), key=lambda d: -d["popularity"])
+
+
+def _use_case_links(docs: list[dict]) -> list[dict]:
+    """Products' use-case list docs -> one link per name, taking turns across products."""
+    lists = [[{"id": f"{d['id']}-{k}", "path": d["path"], "type": "use_case", "title": name}
+              for k, name in enumerate(d.get("use_case_names", []))] for d in docs]
+    return _by_title([x for row in itertools.zip_longest(*lists) for x in row if x])
 
 
 def _context_panels(q: str, ctx) -> dict:
-    """Empty query on a product page: that product's panels (as on hover)."""
-    cprod = ctx[0]
-    panels = product_panels(cprod["product_ids"][0])
-    return {"query": q, "rule": "context", "intent": None, "anchor": cprod["title"], "anchor2": None,
-            "category_exact": None, "use_cases_semantic": False, "context": _context_info(ctx),
-            "sections": [{"key": "products", "label": SECTION_LABELS["products"], "items": [_item(cprod)]}]
-                        + panels["sections"]}
+    """Empty query: the page's own panels. A product: as on hover; a comparison: both products'
+    (taking turns, the page itself first); a category: its top products and their pages."""
+    if ctx["kind"] == "category":
+        prods, ids = ctx["members"][:PAGE_SIZE], _member_ids(ctx)
+        kinds = ["use_case", "news", "customer_story", "alternatives"]
+        res = msearch([_members_search(k, ids) for k in kinds] + _within_searches(ids)) if ids else []
+        got = {"category": [ctx["category"]], **dict(zip(kinds, res)),
+               "compare": _merge_within(res[len(kinds):])[:PAGE_SIZE]}
+        sections = [{"key": k, "label": SECTION_LABELS[k], "items": [_item(d) for d in got[k]]}
+                    for k in ["category", *kinds, "compare"] if got.get(k)]
+    else:
+        prods = [d for d, _ in ctx["products"]]
+        panels = [{s["key"]: s["items"] for s in product_panels(d["product_ids"][0])["sections"]} for d in prods]
+        sections = []
+        for k in PANEL_ORDER:
+            first = {}
+            for x in (x for row in itertools.zip_longest(*(pl.get(k, []) for pl in panels)) for x in row if x):
+                first.setdefault(norm(x["title"]) if k == "use_cases" else x["url"], x)
+            items = sorted(first.values(), key=lambda x: x["path"] != ctx["path"]) if k == "compare" \
+                else list(first.values())
+            if items:
+                sections.append({"key": k, "label": SECTION_LABELS[k], "items": items})
+    return {"query": q, "rule": "context", "intent": None,
+            "anchor": prods[0]["title"] if prods and ctx["kind"] != "category" else None,
+            "anchor2": prods[1]["title"] if ctx["kind"] == "compare" else None,
+            "category_exact": ctx["name"] if ctx["kind"] == "category" else None,
+            "use_cases_semantic": False, "context": _context_info(ctx),
+            "sections": [{"key": "products", "label": SECTION_LABELS["products"],
+                          "items": [_item(d) for d in prods]}] + sections}
 
 
 def _run(q: str, semantic: bool | None = None, ctx=None) -> dict:
@@ -567,7 +673,8 @@ def _run(q: str, semantic: bool | None = None, ctx=None) -> dict:
         return {"query": q, "rule": "too_short", "anchor": None, "anchor2": None, "intent": None, "sections": []}
 
     force_compare = False
-    if ctx and nq.split()[0] in CONTEXT_COMPARE_LEADS:   # 'vs demandbase' on the 6sense page: 6sense vs Demandbase
+    if ctx and ctx["kind"] != "category" and nq.split()[0] in CONTEXT_COMPARE_LEADS:
+        # 'vs demandbase' on the 6sense page: 6sense vs Demandbase
         rest = " ".join(_strip_filler(nq.split()[1:], True))
         if len(rest) >= MIN_CHARS:
             nq, force_compare = rest, True
@@ -613,7 +720,6 @@ def _run(q: str, semantic: bool | None = None, ctx=None) -> dict:
                 keys.append(key)
     elif p["intent"]:                               # intent, no confident product: candidates' pages, else the most popular
         scope, entity = p.get("scope"), p.get("entity")
-        bare = not scope and not entity             # 'news': every news page, paged on scroll
         if scope or not entity:
             searches.append(dict(q="*", filter_by=f"type:={p['intent']}" + (
                 f" && product_ids:[{','.join(map(str, scope))}]" if scope else ""),
@@ -784,6 +890,14 @@ def _run(q: str, semantic: bool | None = None, ctx=None) -> dict:
         if pres["found"] > PAGE_SIZE:
             paging["products"] = {"total": pres["found"],
                                   "next": {"kind": "page", "type": "product", "q": nq, "page": 2}}
+    core = " ".join(t for t in nq.split() if t not in GENERIC_WORDS)   # 'crm software' -> 'crm'
+    core_ids = {d["id"] for d in topic_aliases(COLLECTION.get()).get(core, [])}
+    topic_cats = [] if anchor else [c for c in got.get("category", [])
+                                    if norm(c["title"]) in (nq, core) or c["id"] in alias_ids | core_ids]
+    if topic_cats:                                  # 'crm', 'abm': the category's products first, most popular first
+        members = msearch([dict(q="*", filter_by="type:=product && category_id:[" + ",".join(
+            f"`{c['id']}`" for c in topic_cats) + "]", sort_by="popularity:desc", per_page=CATEGORY_MEMBERS)])[0]
+        prods = _dedupe(members + prods)
     if ctx:
         prods = _boost_context(ctx, nq, p, got, prods, bare, semantic and len(nq.split()) >= 2)
         if force_compare:
@@ -817,37 +931,43 @@ def _run(q: str, semantic: bool | None = None, ctx=None) -> dict:
 
 
 def _boost_context(ctx, nq: str, p: dict, got: dict, prods: list[dict], bare: bool, sem: bool) -> list[dict]:
-    """Searching from a product's page: its own results first, the global ones kept below.
-    - bare intent ('news'): its news / stories / alternatives / use cases / comparisons first
+    """Searching from a page: its own results first, the global ones kept below. Returns the product list."""
+    return (_boost_category if ctx["kind"] == "category" else _boost_products)(ctx, nq, p, got, prods, bare, sem)
+
+
+def _boost_products(ctx, nq: str, p: dict, got: dict, prods: list[dict], bare: bool, sem: bool) -> list[dict]:
+    """A product page (one product) or a compare page (both):
+    - bare intent ('news'): their news / stories / alternatives / use cases / comparisons first
     - other products shown: '<context> vs <product>' comparisons first (implicit comparison)
-    - its own use cases matching the query first (keyword, and by meaning when semantic)
-    Returns the product list (the context product first on a bare intent)."""
-    cprod, uc_ids = ctx
-    cpid, cname = cprod["product_ids"][0], norm(cprod["product_names"][0])
-    no_heavy = {"exclude_fields": "use_case_text,embedding,use_case_ids"}
-    searches, keys = [], []
+    - their own use cases matching the query first (keyword, and by meaning when semantic)"""
+    cprods = [d for d, _ in ctx["products"]]
+    cpids = [d["product_ids"][0] for d in cprods]
     intent = p["intent"]
+    searches, keys = [], []
     if bare:
-        if intent in PRODUCT_PAGE_TYPES:
-            searches.append(dict(q="*", filter_by=f"type:={intent} && product_ids:={cpid}", per_page=1,
-                                 **(no_heavy if intent == "use_cases" else {})))
-            keys.append("own")
-        if intent in VENDOR_PAGE_TYPES:
-            searches.append(dict(q=cname.split()[0], query_by="title", filter_by=f"type:={intent}",
-                                 num_typos=0, prefix=False, per_page=10))
-            keys.append("vendor")
-        if intent == "compare":
-            searches.append(dict(q="*", filter_by=f"type:=compare && product_ids:={cpid}",
-                                 sort_by="popularity:desc", per_page=COMPARE_POOL))
-            keys.append("own")
-    others = [d["product_ids"][0] for d in prods if d.get("type") == "product" and d["product_ids"][0] != cpid]
-    others = others[:AMBIGUOUS_FOCUS]
+        for i, cprod in enumerate(cprods):
+            pid, cname = cprod["product_ids"][0], norm(cprod["product_names"][0])
+            if intent in PRODUCT_PAGE_TYPES:
+                searches.append(dict(q="*", filter_by=f"type:={intent} && product_ids:={pid}", per_page=1,
+                                     **(NO_HEAVY if intent == "use_cases" else {})))
+                keys.append(f"own_{i}")
+            if intent in VENDOR_PAGE_TYPES:
+                searches.append(dict(q=cname.split()[0], query_by="title", filter_by=f"type:={intent}",
+                                     num_typos=0, prefix=False, per_page=10))
+                keys.append(f"vendor_{i}")
+            if intent == "compare":
+                searches.append(dict(q="*", filter_by=f"type:=compare && product_ids:={pid}",
+                                     sort_by="popularity:desc", per_page=COMPARE_POOL))
+                keys.append(f"own_{i}")
+    others = [d["product_ids"][0] for d in prods
+              if d.get("type") == "product" and d["product_ids"][0] not in cpids][:AMBIGUOUS_FOCUS]
     if not bare and others and intent in (None, "compare") and not p.get("pair"):
-        searches.append(dict(q="*", filter_by=f"type:=compare && product_ids:={cpid} && "
+        searches.append(dict(q="*", filter_by=f"type:=compare && product_ids:[{','.join(map(str, cpids))}] && "
                                               f"product_ids:[{','.join(map(str, others))}]", per_page=20))
         keys.append("pairs")
-    if not bare and uc_ids and len(nq) >= 3:
-        own_ucs = f"type:=use_case && id:[{','.join(f'`use_case-{u}`' for u in uc_ids)}]"
+    owner = {u: d["path"] for d, ids in reversed(ctx["products"]) for u in ids}   # use case -> (first) owner's page
+    if not bare and owner and len(nq) >= 3:
+        own_ucs = f"type:=use_case && id:[{','.join(f'`use_case-{u}`' for u in owner)}]"
         searches.append({**use_case_search(nq, False), "filter_by": own_ucs})
         keys.append("uc")
         if sem:
@@ -856,28 +976,79 @@ def _boost_context(ctx, nq: str, p: dict, got: dict, prods: list[dict], bare: bo
     res = dict(zip(keys, msearch(searches))) if searches else {}
 
     if bare:
-        own = res.get("own", [])
-        if intent == "compare":
-            own = _dedupe(_same_category_compares(cprod, own) + own)
-        elif intent == "use_cases":
-            own = [{"id": f"{d['id']}-{k}", "path": d["path"], "type": "use_case", "title": name}
-                   for d in own for k, name in enumerate(d.get("use_case_names", []))]
-        elif intent in VENDOR_PAGE_TYPES and not own:   # no page of its own: the vendor's
-            own = [d for d in res.get("vendor", []) if _vendor_of(d, intent, cname)][:1]
-        elif intent == "category" and cprod.get("category_id"):
-            own = [{"id": cprod["category_id"], "title": cprod["category_title"],
-                    "path": cprod["category_path"], "type": "category"}]
-        got[intent] = _by_title(own + got.get(intent, [])) if intent == "use_cases" \
-            else _dedupe(own + got.get(intent, []))
-        return [cprod] + [d for d in prods if d["id"] != cprod["id"]]
+        lists = []
+        for i, cprod in enumerate(cprods):
+            own, cname = res.get(f"own_{i}", []), norm(cprod["product_names"][0])
+            if intent == "compare":
+                own = _dedupe(_same_category_compares(cprod, own) + own)
+            elif intent in VENDOR_PAGE_TYPES and not own:   # no page of its own: the vendor's
+                own = [d for d in res.get(f"vendor_{i}", []) if _vendor_of(d, intent, cname)][:1]
+            elif intent == "category" and cprod.get("category_id"):
+                own = [{"id": cprod["category_id"], "title": cprod["category_title"],
+                        "path": cprod["category_path"], "type": "category"}]
+            lists.append(own)
+        if intent == "use_cases":
+            got[intent] = _by_title(_use_case_links([d for own in lists for d in own]) + got.get(intent, []))
+        else:                                      # both products' pages taking turns; a compare page's own pair first
+            own = [d for row in itertools.zip_longest(*lists) for d in row if d]
+            own.sort(key=lambda d: d.get("path") != ctx["path"])
+            got[intent] = _dedupe(own + got.get(intent, []))
+        return _dedupe(cprods + prods)
 
     if pairs := res.get("pairs"):                  # implicit comparison, in the product list's order
         rank = {pid: i for i, pid in enumerate(others)}
-        pairs.sort(key=lambda d: min(rank.get(i, len(rank)) for i in d["product_ids"] if i != cpid))
+        pairs.sort(key=lambda d: min(rank.get(i, len(rank)) for i in d["product_ids"] if i not in cpids))
         got["compare"] = _dedupe(pairs + got.get("compare", []))
-    if own_uc := res.get("uc", []) + res.get("uc_sem", []):   # its own use cases, linked to its page
-        got["use_case"] = _by_title([dict(d, path=f"{cprod['path']}#use-cases") for d in own_uc]
-                                    + got.get("use_case", []))
+    if own_uc := res.get("uc", []) + res.get("uc_sem", []):   # their own use cases, linked to the owner's page
+        got["use_case"] = _by_title([dict(d, path=f"{owner[d['id'].removeprefix('use_case-')]}#use-cases")
+                                     for d in own_uc] + got.get("use_case", []))
+        got.pop("use_cases", None)
+    return prods
+
+
+def _boost_category(ctx, nq: str, p: dict, got: dict, prods: list[dict], bare: bool, sem: bool) -> list[dict]:
+    """A category page, through its most popular products:
+    - bare intent ('news'): its products' news / stories / ... first; 'compare': pairs inside the category
+    - products matching the query: the ones in this category first
+    - use cases matching the query: those of its products first"""
+    cat, ids, intent = ctx["category"], _member_ids(ctx), p["intent"]
+    if not ids:
+        return prods
+    searches, keys = [], []
+    if bare and intent in PRODUCT_PAGE_TYPES:
+        searches.append(_members_search(intent, ids))
+        keys.append("own")
+    within = _within_searches(ids) if bare and intent == "compare" else []
+    if not bare and not p.get("anchor2"):          # not while comparing two named products
+        searches.append(dict(q=nq, query_by="product_names", filter_by=f"type:=product && category_id:=`{cat['id']}`",
+                             prefix=True, num_typos=0, drop_tokens_threshold=0, max_candidates=MAX_CANDIDATES,
+                             per_page=PAGE_SIZE))
+        keys.append("prods")
+    if not bare and len(nq) >= 3:
+        own_ucs = f"type:=use_case && product_ids:[{','.join(map(str, ids))}]"
+        searches.append({**use_case_search(nq, False), "filter_by": own_ucs})
+        keys.append("uc")
+        if sem:
+            searches.append({**use_case_search(nq, True), "filter_by": own_ucs})
+            keys.append("uc_sem")
+    found = msearch(searches + within) if searches or within else []
+    res = dict(zip(keys, found))
+
+    if bare:
+        own = res.get("own", [])
+        if intent == "compare":
+            own = _merge_within(found[len(searches):])
+        elif intent == "use_cases":
+            own = _use_case_links(own)
+        elif intent == "category":
+            own = [cat]
+        got[intent] = _by_title(own + got.get(intent, [])) if intent == "use_cases" \
+            else _dedupe(own + got.get(intent, []))
+        return _dedupe(ctx["members"][:PAGE_SIZE] + prods)
+    if in_cat := rank_products(nq, res.get("prods", [])):
+        prods = _dedupe(in_cat + prods)
+    if own_uc := res.get("uc", []) + res.get("uc_sem", []):
+        got["use_case"] = _by_title(own_uc + got.get("use_case", []))
         got.pop("use_cases", None)
     return prods
 
