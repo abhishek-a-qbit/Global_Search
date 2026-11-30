@@ -456,6 +456,22 @@ def _dedupe(docs):
     return list({d["id"]: d for d in docs}.values())
 
 
+def _key_ordered(docs: list[dict], key_pids: list[int]) -> list[dict]:
+    """'X vs Y' rewritten with the key product on the left: the product the user means
+    (the one searched for or whose page they're on), when it's the right side of a pair."""
+    if not key_pids:
+        return docs
+    out = []
+    for d in docs:
+        pair, names = d.get("product_ids", []), d.get("product_names", [])
+        keys = [k for k in key_pids if k in pair]
+        if d.get("type") == "compare" and len(pair) == len(names) == 2 and keys and pair.index(keys[0]) == 1:
+            d = {**d, "title": f"{names[1]} vs {names[0]}",       # ids/names flipped along, so a later
+                 "product_ids": [pair[1], pair[0]], "product_names": [names[1], names[0]]}   # pass can re-flip
+        out.append(d)
+    return out
+
+
 def _same_category_compares(anchor: dict, docs: list[dict]) -> list[dict]:
     """A product's comparisons with products shown in a category (not 'Leandata', none linked),
     of its own category if any ('6sense': ABM tools, not Sendoso's marketing automation ones)."""
@@ -651,17 +667,18 @@ def _context_panels(q: str, ctx) -> dict:
             first = {}
             for x in (x for row in itertools.zip_longest(*(pl.get(k, []) for pl in panels)) for x in row if x):
                 first.setdefault(norm(x["title"]) if k == "use_cases" else x["url"], x)
-            items = sorted(first.values(), key=lambda x: x["path"] != ctx["path"]) if k == "compare" \
-                else list(first.values())
-            if items:
-                sections.append({"key": k, "label": SECTION_LABELS[k], "items": items})
+            if first:
+                sections.append({"key": k, "label": SECTION_LABELS[k], "items": list(first.values())})
+    prods = [d for d in prods if d.get("path") != ctx["path"]]   # never list the page itself
+    sections = [dict(s, items=[x for x in s["items"] if x["path"] != ctx["path"]]) for s in sections]
     return {"query": q, "rule": "context", "intent": None,
             "anchor": prods[0]["title"] if prods and ctx["kind"] != "category" else None,
             "anchor2": prods[1]["title"] if ctx["kind"] == "compare" else None,
             "category_exact": ctx["name"] if ctx["kind"] == "category" else None,
             "use_cases_semantic": False, "context": _context_info(ctx),
-            "sections": [{"key": "products", "label": SECTION_LABELS["products"],
-                          "items": [_item(d) for d in prods]}] + sections}
+            "sections": ([{"key": "products", "label": SECTION_LABELS["products"],
+                           "items": [_item(d) for d in prods]}] if prods else [])
+                        + [s for s in sections if s["items"]]}
 
 
 def _run(q: str, semantic: bool | None = None, ctx=None) -> dict:
@@ -903,6 +920,14 @@ def _run(q: str, semantic: bool | None = None, ctx=None) -> dict:
         if force_compare:
             p = {**p, "intent": "compare"}
     sections = {"products": prods, **got}
+    key_pids = list(dict.fromkeys(d["product_ids"][0]
+                                  for d in [c for c, _ in (ctx or {}).get("products", [])]     # the page's own
+                                           + [x for x in (anchor, b) if x] + prods             # products lead 'vs'
+                                  if d.get("product_ids")))
+    if sections.get("compare"):                     # the product the user means is 'X' in 'X vs Y'
+        sections["compare"] = _key_ordered(sections["compare"], key_pids)
+    if ctx:                                         # never list the page the search is made from
+        sections = {k: [d for d in v if d.get("path") != ctx["path"]] for k, v in sections.items()}
 
     order = ["products", "category", *PRODUCT_PAGE_TYPES, "compare", "industry", "use_case"]
     if p["intent"]:
@@ -1068,7 +1093,8 @@ def compare_chunk(pids: list[int]) -> list[dict]:
     rank = {pid: i for i, pid in enumerate(pids)}
     docs = msearch_all(dict(q="*", filter_by=f"type:=compare && product_ids:[{','.join(map(str, pids))}]",
                             sort_by="popularity:desc"))
-    return sorted(docs, key=lambda d: min(rank.get(i, len(rank)) for i in d["product_ids"]))
+    return _key_ordered(sorted(docs, key=lambda d: min(rank.get(i, len(rank)) for i in d["product_ids"])),
+                        list(pids))                 # the product whose list it is stays on the left of 'vs'
 
 
 PAGE_TYPES = ("news", "customer_story", "alternatives", "use_cases", "compare", "category", "industry")
@@ -1134,7 +1160,7 @@ def product_panels(pid: int) -> dict:
                                             if _vendor_of(v, kind, norm(d["product_names"][0]))])
     compares = _all_docs(f"type:=compare && product_ids:={pid}", sort_by="popularity:desc")
     same = _same_category_compares(d, compares)     # same category first, then all the others
-    got["compare"] = _dedupe(same + compares)
+    got["compare"] = _key_ordered(_dedupe(same + compares), [pid])   # the product itself on the left of 'vs'
     names = got.pop("use_cases")
     got["use_cases"] = [{"id": f"{u['id']}-{k}", "path": u["path"], "type": "use_case", "title": name}
                         for u in names for k, name in enumerate(u.get("use_case_names", []))]
