@@ -109,7 +109,9 @@ LINE = TypeAdapter(Line)
 
 
 def _path(url: str) -> str:
-    return urlsplit(url).path
+    """The page path, with its section if any ('/products/acme-x-12#news': news shown on the product page)."""
+    u = urlsplit(url)
+    return u.path + (f"#{u.fragment}" if u.fragment else "")
 
 
 def read_source(source: str = SOURCE_URL) -> list[str]:

@@ -160,7 +160,7 @@ again before committing.
 | `type` | Fields |
 |---|---|
 | `product` | `id` (the number of `CFProdCode-<id>`), `name`, `url` (product page; `null` or missing: kept but not searchable), `category` (category slug shown for the product), `cat` / `cats` (`{"perma": "<category slug>", "name": "..."}` as in `prod.json`), `use_cases` (`[{"id": "<uuid>", "name": "..."}]`) |
-| `news`, `customer_story`, `alternatives` | `url`, `product_id` (missing: a vendor-level page such as `/vendors/zoom/news`) |
+| `news`, `customer_story`, `alternatives` | `url`, `product_id` (missing: a vendor-level page such as `/vendors/zoom/news`). A url may name a section of the product page: `/products/<slug>-x-<id>#news` |
 | `compare` | `url`, `product_ids` (exactly two) |
 | `category`, `industry` | `url`, `title` |
 
@@ -189,6 +189,7 @@ through the catalog API that are not in the file.
 | `python -m scripts.source sync` | `POST /api/sync` | Writes only the documents that changed; a use case keeps its embedding unless renamed |
 | `python -m scripts.source rebuild` | `POST /api/sync?rebuild=true` | A fresh index from the file alone, in a new collection |
 | `python -m scripts.source export` | - | Writes the live index as a source file (e.g. to capture catalog API changes) |
+| `python -m scripts.section_news [--dry-run]` | - | Adds a `#news` line for each product with news (`news_count` ≥ 1 in `prod.json`) but no news page of its own or of its vendor (replacing earlier `#news` lines); then sync |
 
 The commands take an optional file or URL instead of `SOURCE_URL`
 (`python -m scripts.source sync other.jsonl.gz`). Run them with `.\.venv\Scripts\python.exe`
